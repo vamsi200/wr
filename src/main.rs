@@ -1,3 +1,6 @@
+mod preferences;
+use preferences::{BOUNDS, INTERVALS, Preferences, THEMES};
+mod font_settings;
 use raylib::prelude::*;
 use serde_json::{Value, json};
 use std::{
@@ -560,10 +563,9 @@ struct Theme {
 
 impl Theme {
     fn new(index: usize) -> Self {
-        // LLM
         let a = match index {
             1 => [
-                0xebe7da, 0x1c1b17, 0x706b60, 0xbdb8a6, 0x3d6b35, 0xa34516, 0xb52c26,
+                0xfaf8f2, 0x282522, 0x615e57, 0xdcd8ce, 0x006f61, 0xb6370c, 0xb52c26,
             ],
             2 => [
                 0x181818, 0xe4e4ef, 0xa6a6b1, 0x484848, 0x73c936, 0xffdd33, 0xf43841,
@@ -572,7 +574,7 @@ impl Theme {
                 0x2e3440, 0xeceff4, 0xb8c4d8, 0x4c566a, 0xa3be8c, 0xebcb8b, 0xbf616a,
             ],
             _ => [
-                0x191a18, 0xe8e4d8, 0xa5a397, 0x55564e, 0x9bc78b, 0xf1ae70, 0xf28c85,
+                0x1b1b1b, 0xf7f2e8, 0xbdb8af, 0x393836, 0x7cd6bf, 0xff885d, 0xf28c85,
             ],
         };
 
@@ -621,7 +623,8 @@ enum Item {
     Group(&'static str),
     Row(String, String, u8),
     Bar(f64, u8),
-    Graph(String, Vec<f64>, Option<f64>),
+    Charge(f64, Option<f64>),
+    Graph(Option<Vec<u64>>, Vec<f64>, Option<f64>),
     Note(String),
 }
 
@@ -674,8 +677,8 @@ fn baseline<'a>(
         .last()
 }
 
-fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec<Item> {
-    let mut out = vec![Item::Heading("01  STORAGE".into())];
+fn items(s: &Value, h: &[Value], _samples: &[&Value], threshold: [i32; 3]) -> Vec<Item> {
+    let mut out = vec![Item::Heading("NVMe storage".into())];
 
     if arr(&s["disks"]).is_empty() {
         out.push(Item::Note("No NVMe controller detected".into()));
@@ -703,7 +706,7 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
         out.push(row("Endurance used", fmt(&a["percentage_used"], "%", 0), l));
 
         if let Some(v) = used {
-            out.push(Item::Bar(v, l));
+            out.push(Item::Bar(v, 0));
         }
 
         out.push(val("Lifetime host writes", &d["writes"], " TB", 2));
@@ -751,7 +754,16 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
             ));
         }
 
-        out.push(Item::Group("Write trend"));
+        out.push(Item::Group("Daily host writes"));
+        let values = daily(h, d, snapshot_time(s));
+        let peak = values
+            .iter()
+            .copied()
+            .filter(|n| n.is_finite())
+            .reduce(f64::max);
+        if peak.is_some() {
+            out.push(Item::Graph(None, values, peak))
+        }
 
         if let Some((old, age)) = baseline(h, s, "disks", &d["id"], 86400) {
             if let Some((new, old)) = d["writes"].as_f64().zip(old["writes"].as_f64()) {
@@ -770,7 +782,7 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
         }
     }
 
-    out.push(Item::Heading("02  BATTERY".into()));
+    out.push(Item::Heading("Battery".into()));
 
     if arr(&s["batteries"]).is_empty() {
         out.push(Item::Note("No battery detected".into()));
@@ -785,14 +797,13 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
         out.push(row("Capacity retained", fmt(&b["health"], "%", 1), l));
 
         if let Some(v) = v {
-            out.push(Item::Bar(v, l));
+            out.push(Item::Bar(v, 1));
         }
 
-        out.push(Item::Group("Charging"));
         out.push(val("Current charge", &b["charge"], "%", 0));
 
         if let Some(v) = b["charge"].as_f64() {
-            out.push(Item::Bar(v, 0));
+            out.push(Item::Charge(v, b["limit"].as_f64()));
         }
 
         out.push(row("Status", txt(&b["status"]), 0));
@@ -800,7 +811,7 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
         out.push(Item::Group("Wear history"));
         out.push(val("Charge cycles", &b["cycles"], "", 0));
 
-        let trend: Vec<_> = h
+        let (times, trend): (Vec<u64>, Vec<f64>) = h
             .iter()
             .rev()
             .take_while(|sample| {
@@ -811,8 +822,9 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
                     .iter()
                     .find(|old| old["id"] == b["id"])?["health"]
                     .as_f64()
+                    .map(|v| (snapshot_time(sample), v))
             })
-            .collect();
+            .unzip();
 
         if trend.len() >= 2 {
             let peak = trend.iter().copied().reduce(f64::max);
@@ -820,7 +832,7 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
             out.push(Item::Note("Capacity retained / last 30 days".into()));
 
             out.push(Item::Graph(
-                "Battery".into(),
+                Some(times.into_iter().rev().collect()),
                 trend.into_iter().rev().collect(),
                 peak,
             ));
@@ -841,49 +853,7 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
         }
     }
 
-    out.push(Item::Heading("03  THERMALS".into()));
-
-    for kind in ["CPU", "NVMe", "GPU"] {
-        let current = temp(s, kind);
-
-        out.push(row(
-            kind,
-            current
-                .map(|v| format!("{v:.0} C"))
-                .unwrap_or_else(|| "n/a".into()),
-            level(
-                current,
-                if kind == "NVMe" {
-                    70.0
-                } else if kind == "CPU" {
-                    threshold[0] as f64
-                } else {
-                    85.0
-                },
-                false,
-            ),
-        ));
-
-        {
-            let series: Vec<_> = samples.iter().filter_map(|v| temp(v, kind)).collect();
-
-            if !series.is_empty() {
-                let min = series.iter().copied().fold(f64::INFINITY, f64::min);
-
-                let max = series.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-                let avg = series.iter().sum::<f64>() / series.len() as f64;
-
-                out.push(Item::Note(format!(
-                    "Min {min:.0} C    Avg {avg:.1} C    Max {max:.0} C"
-                )));
-            }
-
-            let peak = series.iter().copied().reduce(f64::max);
-
-            out.push(Item::Graph(kind.into(), series, peak));
-        }
-    }
+    out.push(Item::Heading("Cooling & load".into()));
 
     if s["gpus"].as_array().is_some_and(Vec::is_empty) && temp(s, "GPU").is_none() {
         out.push(Item::Note("GPU readings unavailable".into()));
@@ -914,7 +884,7 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
         ));
     }
 
-    out.push(Item::Heading("04  ALERTS".into()));
+    out.push(Item::Heading("Current alerts".into()));
 
     let mut notes = 0;
 
@@ -1022,19 +992,112 @@ fn items(s: &Value, h: &[Value], samples: &[&Value], threshold: [i32; 3]) -> Vec
     out
 }
 
-fn height(i: &Item) -> i32 {
-    match i {
-        Item::Heading(_) => 42,
-        Item::Group(_) | Item::Device(_) => 34,
-        Item::Row(..) => 26,
-        Item::Graph(..) => 84,
-        Item::Bar(..) => 20,
-        _ => 25,
+fn right(d: &mut impl RaylibDraw, f: &Font, s: &str, x: i32, y: i32, n: i32, c: Color) {
+    text(d, f, s, x - width(f, s, n), y, n, c)
+}
+fn inside(m: Vector2, x: i32, y: i32, w: i32, h: i32) -> bool {
+    m.x >= x as f32 && m.y >= y as f32 && m.x < (x + w) as f32 && m.y < (y + h) as f32
+}
+fn stripe(d: &mut impl RaylibDraw, t: Theme, x: i32, y: i32, w: i32, v: f64, c: Color) {
+    for i in 0..50 {
+        let a = x + i * w / 50;
+        let b = x + (i + 1) * w / 50;
+        d.draw_rectangle(a, y, b - a - 2, 16, t.line);
+        let fill = ((b - a - 2) as f64 * (v / 2. - i as f64).clamp(0., 1.)).round() as i32;
+        if fill > 0 {
+            d.draw_rectangle(a, y, fill, 16, c)
+        }
     }
 }
+fn tones(t: Theme) -> [Color; 3] {
+    [
+        t.warn,
+        if t.bg.r > 150 {
+            color(0x6340ac)
+        } else {
+            color(0xbaa7ff)
+        },
+        t.ok,
+    ]
+}
 
+// One endpoint per rolling 24-hour bin. Never turn a missing day or counter reset into zero writes.
+fn daily(history: &[Value], disk: &Value, end: u64) -> Vec<f64> {
+    let mut points = [None; 31];
+    for s in history.iter().rev() {
+        let Some(age) = end.checked_sub(snapshot_time(s)) else {
+            continue;
+        };
+        if age > 30 * 86400 {
+            break;
+        }
+        let i = 30 - (age / 86400) as usize;
+        if points[i].is_none() {
+            points[i] = arr(&s["disks"])
+                .iter()
+                .find(|v| v["id"] == disk["id"])
+                .and_then(|v| v["writes"].as_f64().map(|n| (n, age)));
+        }
+    }
+    points[30] = disk["writes"].as_f64().map(|n| (n, 0));
+    points
+        .windows(2)
+        .map(|p| match (p[0], p[1]) {
+            (Some((a, old)), Some((b, new))) if b >= a && old - new >= 43200 => {
+                (b - a) * 1000. * 86400. / (old - new) as f64
+            }
+            _ => f64::NAN,
+        })
+        .collect()
+}
+fn wrapped(f: &Font, s: &str, w: i32, n: i32) -> Vec<String> {
+    let mut lines = vec![];
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if width(f, &candidate, n) <= w {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line))
+        }
+        for c in word.chars() {
+            if width(f, &format!("{line}{c}"), n) > w {
+                lines.push(std::mem::take(&mut line))
+            }
+            line.push(c)
+        }
+    }
+    lines.push(line);
+    lines
+}
+fn hero(a: &str) -> bool {
+    matches!(a, "Endurance used" | "Capacity retained" | "Current charge")
+}
+fn item_height(f: &Font, i: &Item, w: i32) -> i32 {
+    match i {
+        Item::Heading(_) => 48,
+        Item::Device(s) => wrapped(f, s, w, 18).len() as i32 * 22 + 20,
+        Item::Group(_) => 44,
+        Item::Row(a, _, _) if hero(a) => 79,
+        Item::Row(a, b, _) => {
+            if width(f, a, 17) + width(f, b, 17) + 18 > w {
+                (wrapped(f, a, w, 17).len() + wrapped(f, b, w, 17).len()) as i32 * 21 + 14
+            } else {
+                39
+            }
+        }
+        Item::Graph(..) => 165,
+        Item::Bar(..) | Item::Charge(..) => 42,
+        Item::Note(s) => wrapped(f, s, w, 16).len() as i32 * 21 + 12,
+    }
+}
 fn draw_item(
-    meter: f32,
     d: &mut impl RaylibDraw,
     f: &Font,
     t: Theme,
@@ -1042,94 +1105,424 @@ fn draw_item(
     x: i32,
     y: i32,
     w: i32,
+    meter: f32,
 ) {
     match i {
-        Item::Heading(s) => {
-            text(d, f, s, x, y + 15, 20, t.ink);
+        Item::Heading(s) => text(d, f, s, x, y + 9, 26, t.ink),
+        Item::Device(s) | Item::Note(s) => {
+            let device = matches!(i, Item::Device(_));
+            let n = if device { 18 } else { 16 };
+            if device {
+                d.draw_line(x, y, x + w, y, t.line)
+            }
+            for (j, line) in wrapped(f, s, w, n).iter().enumerate() {
+                text(d, f, line, x, y + 8 + j as i32 * 22, n, t.muted)
+            }
         }
-        Item::Device(name) => {
-            text(d, f, &fit(f, name, w, 17), x, y + 7, 17, t.ink);
-        }
-        Item::Group(s) => {
-            text(d, f, s, x, y + 11, 16, t.ink);
-        }
-        Item::Note(s) => {
-            text(d, f, &fit(f, s, w, 15), x, y + 3, 15, t.muted);
+        Item::Group(s) => text(d, f, &s.to_uppercase(), x, y + 18, 15, t.muted),
+        Item::Row(a, b, l) if hero(a) => {
+            text(d, f, &a.to_uppercase(), x, y + 8, 15, t.muted);
+            text(d, f, b, x, y + 30, 42, if *l >= 2 { t.warn } else { t.ink });
         }
         Item::Row(a, b, l) => {
-            let b = fit(f, b, w / 2, 17);
-            let bw = width(f, &b, 17);
-            let a = fit(f, a, w - bw - 20, 17);
-
-            text(d, f, &a, x, y + 2, 17, t.muted);
-            text(d, f, &b, x + w - bw, y + 2, 17, shade(t, *l));
-        }
-        Item::Bar(v, l) => {
-            let bw = (w / 20).max(1);
-
-            for k in 0..20 {
-                d.draw_rectangle(
-                    x + k * bw,
-                    y + 3,
-                    (bw - 3).max(1),
-                    9,
-                    if (k as f64 + 0.5) * 5.0 <= *v * meter as f64 {
-                        shade(t, *l)
-                    } else {
-                        t.line
-                    },
-                );
-            }
-        }
-        Item::Graph(kind, a, peak) => {
-            if a.len() < 2 {
-                text(d, f, "Not enough recorded samples", x, y + 6, 14, t.muted);
-            } else {
-                let low = a.iter().copied().reduce(f64::min).unwrap_or(0.0);
-                let high = peak.unwrap_or(low);
-                let graph_w = (w - 155).max(20);
-                let n = a.len().min(graph_w as usize);
-                let mut previous = None;
-
-                for k in 0..n {
-                    let start = k * a.len() / n;
-                    let end = (k + 1) * a.len() / n;
-
-                    let v = a[start..end]
-                        .iter()
-                        .copied()
-                        .reduce(f64::max)
-                        .unwrap_or(low);
-
-                    let bh = (3.0 + 54.0 * (v - low) / (high - low).max(1.0)) as i32;
-
-                    let xx = x + k as i32 * (graph_w - 1) / (n as i32 - 1);
-
-                    let point = Vector2::new(xx as f32, (y + 64 - bh) as f32);
-
-                    if let Some(last) = previous {
-                        d.draw_line_ex(last, point, 2.0, t.ink);
-                    }
-
-                    previous = Some(point);
+            d.draw_line(x, y, x + w, y, t.line);
+            if width(f, a, 17) + width(f, b, 17) + 18 > w {
+                let mut yy = y + 6;
+                for line in wrapped(f, a, w, 17) {
+                    text(d, f, &line, x, yy, 17, t.muted);
+                    yy += 21
                 }
-
-                text(
-                    d,
-                    f,
-                    &if kind == "Battery" {
-                        format!("{low:.1}-{high:.1}%")
-                    } else {
-                        format!("{low:.0}-{high:.0} C")
-                    },
-                    x + graph_w + 12,
-                    y + 12,
-                    15,
-                    t.muted,
-                );
+                for line in wrapped(f, b, w, 17) {
+                    text(d, f, &line, x, yy, 17, shade(t, *l));
+                    yy += 21
+                }
+            } else {
+                text(d, f, a, x, y + 10, 17, t.ink);
+                right(d, f, b, x + w, y + 10, 17, shade(t, *l))
             }
+        }
+        Item::Charge(v, limit) => {
+            d.draw_rectangle_lines(x, y, w - 7, 30, t.muted);
+            d.draw_rectangle(x + w - 6, y + 9, 5, 12, t.muted);
+            let fill = ((w - 17) as f64 * v.clamp(0., 100.) / 100. * meter as f64) as i32;
+            if fill > 0 {
+                d.draw_rectangle(x + 5, y + 5, fill, 20, t.ok)
+            }
+            if let Some(l) = limit {
+                d.draw_rectangle(
+                    x + 5 + ((w - 17) as f64 * l.clamp(0., 100.) / 100.) as i32,
+                    y + 2,
+                    2,
+                    26,
+                    t.ink,
+                )
+            }
+        }
+        Item::Bar(v, k) => stripe(
+            d,
+            t,
+            x,
+            y + 6,
+            w,
+            *v * meter as f64,
+            if *k == 0 { t.warn } else { t.ok },
+        ),
+        Item::Graph(times, v, peak) => {
+            let Some(high) = *peak else { return };
+            let bars = times.is_none();
+            let low = if bars {
+                0.
+            } else {
+                v.iter().copied().reduce(f64::min).unwrap_or(0.)
+            };
+            let base = y + 132;
+            for j in 0..4 {
+                d.draw_line(x, base - j * 33, x + w, base - j * 33, t.line)
+            }
+            let caption = if bars {
+                format!("Peak {high:.1} GB/day")
+            } else {
+                format!("{low:.2}% - {high:.2}%")
+            };
+            text(d, f, &caption, x, y + 4, 15, t.muted);
+            let mut prev = None;
+            for (j, value) in v.iter().enumerate() {
+                if !value.is_finite() {
+                    continue;
+                }
+                let a = x + j as i32 * w / v.len() as i32;
+                let height = if high == low && !bars {
+                    50
+                } else {
+                    ((value - low) / (high - low).max(1e-9) * 99.) as i32
+                };
+                if bars {
+                    d.draw_rectangle(a, base - height.max(1), w / 30 - 2, height.max(1), t.warn)
+                } else {
+                    let times = times.as_ref().unwrap();
+                    let duration = times.last().unwrap().saturating_sub(times[0]).max(1);
+                    let px = x
+                        + (times[j].saturating_sub(times[0]) as f64 / duration as f64 * w as f64)
+                            .round() as i32;
+                    if prev == Some((px, base - height)) {
+                        continue;
+                    }
+                    if let Some((ox, oy)) = prev {
+                        if px > ox {
+                            d.draw_rectangle(ox, oy, px - ox, base - oy, Color { a: 24, ..t.ok });
+                            d.draw_rectangle(ox, oy, px - ox, 2, t.ok);
+                        }
+                        d.draw_line(px, oy, px, base - height, t.ok)
+                    }
+                    prev = Some((px, base - height));
+                }
+            }
+            text(
+                d,
+                f,
+                if bars { "30 days ago" } else { "Oldest sample" },
+                x,
+                base + 8,
+                15,
+                t.muted,
+            );
+            right(d, f, "Latest", x + w, base + 8, 15, t.muted);
         }
     }
+}
+const KINDS: [&str; 3] = ["CPU", "GPU", "NVMe"];
+const PERIODS: [&str; 4] = ["Live", "1h", "24h", "7d"];
+fn traces(
+    d: &mut impl RaylibDraw,
+    f: &Font,
+    t: Theme,
+    o: &Overview,
+    current: &Value,
+    x: i32,
+    y: i32,
+    w: i32,
+    rh: i32,
+    m: Vector2,
+    click: bool,
+    show: &mut [bool; 3],
+    focus: usize,
+    next: &mut usize,
+    range: &mut usize,
+) {
+    text(d, f, "Temperature", x, y + 16, 26, t.ink);
+    for (i, name) in PERIODS.iter().enumerate() {
+        let px = x + w - 201 + i as i32 * 52;
+        if button(d, f, t, name, px, y + 14, m, click) {
+            *range = i
+        }
+        if *range == i {
+            d.draw_rectangle(px + 8, y + 42, width(f, name, 16), 2, t.warn)
+        }
+    }
+    let start = y + 58;
+    let left = x + w * 18 / 100;
+    let len = w - w * 18 / 100 - 105;
+    let window = o.window().max(1);
+    let over_plot = inside(m, left, start, len, 3 * rh);
+    let when = o
+        .end
+        .saturating_sub((((left + len) as f32 - m.x) / len as f32 * window as f32).max(0.) as u64);
+    let hover = over_plot
+        && o.traces
+            .iter()
+            .enumerate()
+            .any(|(i, p)| show[i] && p.iter().any(|p| p.0.abs_diff(when) <= window / 30 + 3));
+    if hover {
+        text(
+            d,
+            f,
+            &time_label(o.end - when),
+            x + 183,
+            y + 21,
+            16,
+            t.muted,
+        )
+    }
+    let mut low = 25f64;
+    let mut high = 85f64;
+    for &(_, v) in o.traces.iter().flatten() {
+        low = low.min(v - 2.);
+        high = high.max(v + 2.)
+    }
+    for (i, data) in o.traces.iter().enumerate() {
+        let yy = start + i as i32 * rh;
+        let mid = yy + rh / 2;
+        let c = tones(t)[i];
+        d.draw_line(x, yy, x + w, yy, t.line);
+        if click && inside(m, x, yy, left - x, rh / 2) {
+            show[i] = !show[i]
+        }
+        if click && inside(m, x, mid, left - x, rh / 2) {
+            *next = 3
+        }
+        if i < 2 && focus == i + 2 {
+            d.draw_rectangle(x - 10, yy + 8, 3, rh - 16, c)
+        }
+        if show[i] {
+            d.draw_circle(x + 5, mid - 16, 4., c)
+        } else {
+            d.draw_circle_lines(x + 5, mid - 16, 4., t.muted)
+        }
+        text(
+            d,
+            f,
+            KINDS[i],
+            x + 18,
+            mid - 25,
+            17,
+            if show[i] { c } else { t.muted },
+        );
+        let nearest = if hover {
+            data.iter()
+                .min_by_key(|p| p.0.abs_diff(when))
+                .filter(|p| p.0.abs_diff(when) <= window / 30 + 3)
+        } else {
+            None
+        };
+        let value = if hover && show[i] {
+            nearest.map(|p| p.1)
+        } else {
+            temp(current, KINDS[i])
+        };
+        if let Some(v) = value {
+            let label = format!("{v:.0}");
+            text(d, f, &label, x, mid - 3, 32, t.ink);
+            let dx = x + width(f, &label, 32) + 5;
+            d.draw_circle_lines(dx, mid + 6, 2.8, t.ink);
+            text(d, f, "C", dx + 5, mid + 1, 19, t.ink);
+        } else {
+            text(d, f, "n/a", x, mid, 22, t.muted)
+        }
+        for j in 0..=6 {
+            for k in (6..rh - 4).step_by(5) {
+                d.draw_rectangle(left + j * len / 6, yy + k, 1, 2, t.line)
+            }
+        }
+        if !show[i] || data.is_empty() {
+            text(
+                d,
+                f,
+                if !show[i] {
+                    "Hidden  /  click sensor to show"
+                } else {
+                    "No sensor samples"
+                },
+                left + 12,
+                mid - 9,
+                16,
+                t.muted,
+            );
+            continue;
+        }
+        let (mut min, mut max, mut sum) = (f64::INFINITY, f64::NEG_INFINITY, 0.);
+        let point = |(time, v): (u64, f64)| {
+            let px =
+                left + len - ((o.end - time) as f64 / window as f64 * len as f64).round() as i32;
+            let py = yy + rh - 8 - ((v - low) / (high - low) * (rh - 16) as f64) as i32;
+            (px, py)
+        };
+        let mut prev = None;
+        let mut last_stamp = None;
+        for &(stamp, v) in data {
+            min = min.min(v);
+            max = max.max(v);
+            sum += v;
+            let (px, py) = point((stamp, v));
+            if last_stamp.is_some_and(|old| stamp - old > if o.range == 120 { 10 } else { 610 }) {
+                prev = None
+            }
+            last_stamp = Some(stamp);
+            if let Some((ox, oy)) = prev {
+                for j in ox..px {
+                    let sy = oy + (py - oy) * (j - ox) / (px - ox);
+                    d.draw_rectangle_gradient_v(
+                        j,
+                        sy,
+                        1,
+                        yy + rh - sy,
+                        Color { a: 58, ..c },
+                        Color { a: 1, ..c },
+                    );
+                }
+                d.draw_line_ex(
+                    Vector2::new(ox as f32, oy as f32),
+                    Vector2::new(px as f32, py as f32),
+                    1.9,
+                    c,
+                )
+            }
+            prev = Some((px, py))
+        }
+        if hover {
+            d.draw_line(m.x as i32, yy, m.x as i32, yy + rh, c)
+        }
+        if let Some(&(px, py)) = if hover { nearest } else { data.last() } {
+            let (a, b) = point((px, py));
+            d.draw_circle(a, b, 3.6, c)
+        }
+        for (j, (name, v)) in [("avg", sum / data.len() as f64), ("max", max), ("min", min)]
+            .iter()
+            .enumerate()
+        {
+            let by = mid - 30 + j as i32 * 21;
+            text(d, f, name, x + w - 82, by, 15, t.muted);
+            right(d, f, &format!("{v:.1}"), x + w, by, 16, t.ink)
+        }
+    }
+    let base = start + rh * 3;
+    d.draw_line(left, base, left + len, base, t.line);
+    for j in 0..=3 {
+        let label = time_label(window * (3 - j) / 3);
+        text(
+            d,
+            f,
+            &label,
+            left + len * j as i32 / 3 - width(f, &label, 15) / 2,
+            base + 9,
+            15,
+            t.muted,
+        );
+    }
+}
+fn limits_ui(
+    d: &mut impl RaylibDraw,
+    f: &Font,
+    t: Theme,
+    o: &Overview,
+    s: &Value,
+    x: i32,
+    y: i32,
+    w: i32,
+    m: Vector2,
+    click: bool,
+    held: bool,
+    drag: &mut Option<usize>,
+    limits: &mut [i32; 3],
+    bounds: &[(i32, i32); 3],
+) -> bool {
+    let mut changed = false;
+    text(d, f, "Alert thresholds", x, y + 15, 26, t.ink);
+    for (i, key) in [Some(0), None, None, Some(2), Some(1)]
+        .into_iter()
+        .enumerate()
+    {
+        let yy = y + 62 + i as i32 * 69;
+        let unit = if i < 3 { " C" } else { "%" };
+        let name = ["CPU", "GPU", "NVMe", "SSD wear", "Battery health"][i];
+        let value = if i < 3 {
+            temp(s, name)
+        } else {
+            o.cards[i - 3].3
+        };
+        d.draw_line(x, yy, x + w, yy, t.line);
+        text(d, f, name, x, yy + 10, 18, t.ink);
+        text(
+            d,
+            f,
+            &value.map_or("Unavailable".into(), |v| format!("Now {v:.1}{unit}")),
+            x,
+            yy + 34,
+            15,
+            t.muted,
+        );
+        let a = x + 155;
+        let len = w - 348;
+        let by = yy + 32;
+        d.draw_rectangle(a, by, len, 4, t.line);
+        let limit = if let Some(k) = key {
+            let (lo, hi) = bounds[k];
+            if click && inside(m, a - 5, by - 14, len + 10, 30) {
+                *drag = Some(k)
+            }
+            let old = limits[k];
+            if *drag == Some(k) && (held || click) {
+                limits[k] = lo
+                    + (((m.x - a as f32) / len as f32).clamp(0., 1.) * (hi - lo) as f32).round()
+                        as i32
+            }
+            for (sign, delta, dx) in [("-", -1, -60), ("+", 1, -30)] {
+                if button(d, f, t, sign, x + w + dx, yy + 19, m, click) {
+                    limits[k] = (limits[k] + delta).clamp(lo, hi)
+                }
+            }
+            changed |= old != limits[k];
+            let p = (limits[k] - lo).clamp(0, hi - lo) * len / (hi - lo);
+            d.draw_rectangle(a, by, p, 4, t.warn);
+            d.draw_circle(a + p, by + 2, 7., t.warn);
+            limits[k]
+        } else {
+            let v = if i == 1 { 85 } else { 70 };
+            if let Some(n) = value {
+                d.draw_rectangle(
+                    a,
+                    by,
+                    (len as f64 * n.clamp(0., 100.) / 100.) as i32,
+                    4,
+                    tones(t)[i],
+                )
+            }
+            d.draw_rectangle(a + len * v / 100, by - 5, 2, 14, t.ink);
+            right(d, f, "Fixed", x + w, yy + 24, 15, t.muted);
+            v
+        };
+        let prefix = if i == 4 { "Below" } else { "At least" };
+        let l = level(value, limit as f64, i == 4);
+        right(
+            d,
+            f,
+            &format!("{prefix} {limit}{unit}"),
+            x + w - 69,
+            yy + 24,
+            16,
+            if l == 2 { t.warn } else { t.ink },
+        )
+    }
+    changed
 }
 
 fn button(
@@ -1156,18 +1549,6 @@ fn button(
     text(d, f, s, x + 8, y + 5, 16, t.ink);
 
     hover && click
-}
-
-fn layout(w: i32, h: i32, section: usize) -> (i32, i32, i32, bool, i32, i32) {
-    let margin = 20.max((w - 1540) / 2);
-    let span = w - 2 * margin;
-
-    let bottom = h - if span < 1080 { 82 } else { 48 };
-    let split = section == 0 && span >= 800;
-    let col = if section == 0 { span } else { span.min(940) };
-    let left = (w - col) / 2;
-
-    (margin, span, bottom, split, col, left)
 }
 
 #[derive(Default)]
@@ -1321,267 +1702,7 @@ impl Overview {
 
         self.end.saturating_sub(start).max(20).min(self.range)
     }
-
-    fn draw(
-        &self,
-        d: &mut impl RaylibDraw,
-        f: &Font,
-        t: Theme,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        split: bool,
-        meter: f32,
-        focus: usize,
-        mouse: Vector2,
-        click: bool,
-        show: &mut [bool; 3],
-        animated: &[f32; 4],
-        motion: f32,
-    ) -> Option<usize> {
-        let mut target = None;
-
-        let cool = if t.bg.r > 180 {
-            color(0x226078)
-        } else {
-            color(0x90bfce)
-        };
-
-        let colors = [t.ink, cool, t.ok];
-        let step = (w + 16) / 4;
-
-        for (i, (value, caption, l, _)) in self.cards.iter().enumerate() {
-            let xx = x + i as i32 * step;
-            let cw = step - 16;
-
-            let over = mouse.x >= xx as f32
-                && mouse.x < (xx + cw) as f32
-                && mouse.y >= y as f32
-                && mouse.y < (y + 130) as f32;
-
-            if over && click {
-                target = Some((i + 1).min(3));
-            }
-
-            if over || focus == i {
-                d.draw_rectangle(
-                    xx,
-                    y + 3,
-                    cw,
-                    124,
-                    Color::new(t.ink.r, t.ink.g, t.ink.b, 16),
-                );
-            }
-
-            let c = if *l >= 2 || i < 2 {
-                shade(t, *l)
-            } else if i == 3 {
-                cool
-            } else {
-                t.ink
-            };
-
-            text(
-                d,
-                f,
-                [
-                    "SSD wear",
-                    "Battery health",
-                    "CPU temperature",
-                    "GPU temperature",
-                ][i],
-                xx,
-                y + 10,
-                16,
-                t.muted,
-            );
-
-            text(d, f, value, xx, y + 32, 34, c);
-
-            for j in 0..20 {
-                let left = xx + j * cw / 20;
-                let width = xx + (j + 1) * cw / 20 - left - 2;
-
-                d.draw_rectangle(left, y + 78, width, 6, t.line);
-
-                let fill = (animated[i] * meter / 5. - j as f32).clamp(0., 1.);
-
-                if fill > 0. {
-                    d.draw_rectangle(left, y + 78, (width as f32 * fill).round() as i32, 6, c);
-                }
-            }
-
-            text(d, f, &fit(f, caption, cw, 15), xx, y + 94, 15, t.muted);
-        }
-
-        let start = y + 133;
-        d.draw_line(x, start, x + w, start, t.line);
-
-        let chart = if split { w * 60 / 100 - 20 } else { w };
-        let ch = if split { h - 133 } else { 310 };
-
-        text(d, f, "TEMPERATURE HISTORY", x, start + 16, 19, t.ink);
-
-        let window = self.window();
-
-        let period = match self.range {
-            120 => "Live / 2s",
-            3600 => "1h",
-            86400 => "24h",
-            _ => "7d",
-        };
-
-        text(
-            d,
-            f,
-            period,
-            x + chart - width(f, period, 16),
-            start + 18,
-            16,
-            t.muted,
-        );
-
-        let mut lx = x;
-
-        for i in 0..3 {
-            let label = format!(
-                "{} {}",
-                if show[i] { "[x]" } else { "[ ]" },
-                ["CPU", "GPU", "SSD"][i]
-            );
-
-            let mut theme = t;
-            theme.ink = if show[i] { colors[i] } else { t.muted };
-
-            if button(d, f, theme, &label, lx, start + 47, mouse, click) {
-                show[i] = !show[i];
-            }
-
-            lx += 104;
-        }
-
-        let base = start + ch - 43;
-        let plot_height = ch - 140;
-        let left = x + 44;
-        let width_px = chart - 54;
-
-        let mut low = 30.0f64;
-        let mut high = 70.0f64;
-
-        for (_, v) in self.traces.iter().flatten() {
-            low = low.min((v / 10.).floor() * 10.);
-            high = high.max((v / 10.).ceil() * 10.);
-        }
-
-        for j in 0..=4 {
-            let yy = base - plot_height * j / 4;
-
-            text(
-                d,
-                f,
-                &format!("{:.0} C", low + (high - low) * j as f64 / 4.),
-                x,
-                yy - 8,
-                14,
-                t.muted,
-            );
-
-            for dx in (0..width_px).step_by(8) {
-                d.draw_line(left + dx, yy, left + dx + 3, yy, t.line);
-            }
-        }
-
-        for j in 0..=4 {
-            let seconds = window * (4 - j) / 4;
-            let label = &time_label(seconds);
-            let ww = width(f, label, 14);
-
-            text(
-                d,
-                f,
-                label,
-                (left + width_px * j as i32 / 4 - ww / 2).clamp(left, x + chart - ww),
-                base + 13,
-                14,
-                t.muted,
-            );
-        }
-
-        let mut enough = false;
-
-        for (i, points) in self.traces.iter().enumerate() {
-            if !show[i] {
-                continue;
-            }
-
-            let mut prev: Option<(u64, Vector2)> = None;
-
-            for &(time, v) in points {
-                let point = Vector2::new(
-                    left as f32
-                        + width_px as f32
-                            * (1. - ((self.end - time) as f32 + motion) / (window as f32 + 2.)),
-                    base as f32 - plot_height as f32 * ((v - low) / (high - low)) as f32,
-                );
-
-                if let Some((last, p)) = prev {
-                    if time.saturating_sub(last) <= 600 {
-                        d.draw_line_ex(p, point, 2., colors[i]);
-                        enough = true;
-                    } else {
-                        d.draw_circle_v(p, 2., colors[i]);
-                    }
-                }
-
-                prev = Some((time, point));
-            }
-
-            if let Some((_, p)) = prev {
-                d.draw_circle_v(p, 3., colors[i]);
-            }
-        }
-
-        if !enough {
-            let msg = if show.iter().any(|v| *v) {
-                "Waiting for temperature history"
-            } else {
-                "Select a sensor above"
-            };
-
-            let xx = left + (width_px - width(f, msg, 16)) / 2;
-
-            d.draw_rectangle(
-                xx - 6,
-                base - plot_height / 2 - 13,
-                width(f, msg, 16) + 12,
-                26,
-                t.bg,
-            );
-
-            text(d, f, msg, xx, base - plot_height / 2 - 9, 16, t.muted);
-        }
-
-        let sx = if split { x + chart + 40 } else { x };
-        let mut sy = if split { start } else { start + ch };
-
-        if split {
-            d.draw_line(sx - 20, start + 14, sx - 20, y + h - 14, t.line);
-        } else {
-            d.draw_line(x, sy, x + w, sy, t.line);
-        }
-
-        let extra = if split { 3 } else { 0 };
-
-        for item in &self.side {
-            draw_item(meter, d, f, t, item, sx, sy, x + w - sx);
-            sy += height(item) + extra;
-        }
-
-        target
-    }
 }
-
 fn snapshot_time(s: &Value) -> u64 {
     s["time"].as_u64().unwrap_or(0)
 }
@@ -1602,47 +1723,48 @@ fn time_label(seconds: u64) -> String {
 }
 
 type Placement<'a> = (&'a Item, i32, i32, i32);
-
-fn detail_layout(items: &[Item], section: usize, width: i32) -> (Vec<Placement<'_>>, i32) {
-    let mut rows = Vec::new();
-    let split = section != 4 && width >= 800;
-    let column = if split { (width - 40) / 2 } else { width };
+fn detail_layout<'a>(
+    f: &Font,
+    items: &'a [Item],
+    section: usize,
+    w: i32,
+) -> (Vec<Placement<'a>>, i32) {
+    let mut rows = vec![];
+    let split = w >= 720 && section != 4;
+    let gap = 56;
+    let first = if split {
+        (w - gap) * if section == 1 { 52 } else { 50 } / 100
+    } else {
+        w
+    };
     let mut y = [0; 2];
     let mut lane = 0;
-
-    for item in items {
-        if matches!(item, Item::Heading(_)) {
-            rows.push((item, 0, 0, width));
-            y = [height(item); 2];
-            continue;
-        }
-
-        if matches!(item, Item::Device(_)) {
+    for it in items {
+        if matches!(it, Item::Device(_)) || matches!(it,Item::Heading(_) if section!=0) {
             let top = y[0].max(y[1]) + 6;
-            rows.push((item, 0, top, width));
-            y = [top + height(item); 2];
+            rows.push((it, 0, top, w));
+            y = [top + item_height(f, it, w); 2];
             lane = 0;
             continue;
         }
-
         if split {
-            match item {
-                Item::Group("Diagnostics" | "Charging" | "NVIDIA" | "Cooling & throttling") => {
-                    lane = 1
-                }
-                Item::Group("Usage" | "Health") => lane = 0,
-                Item::Group("Write trend") => lane = 0,
-                Item::Group("Wear history") => lane = 0,
+            match it {
+                Item::Row(a, _, _) if a == "Current charge" => lane = 1,
+                Item::Group("Health" | "Charging" | "Cooling & throttling") => lane = 1,
+                Item::Group("Daily host writes" | "Wear history" | "NVIDIA") => lane = 0,
+                Item::Heading(s) if s == "BATTERY" || s == "STORAGE" => lane = 1,
                 _ => {}
             }
         }
-
-        rows.push((item, lane as i32 * (column + 40), y[lane], column));
-
-        y[lane] += height(item);
+        let (x, len) = if lane == 0 {
+            (0, first)
+        } else {
+            (first + gap, w - first - gap)
+        };
+        rows.push((it, x, y[lane], len));
+        y[lane] += item_height(f, it, len)
     }
-
-    (rows, y[0].max(y[1]) + 16)
+    (rows, y[0].max(y[1]) + 18)
 }
 
 fn group_items(groups: &mut [Vec<Item>; 4], list: Vec<Item>) {
@@ -1659,28 +1781,16 @@ fn group_items(groups: &mut [Vec<Item>; 4], list: Vec<Item>) {
     }
 }
 
+fn zoom_limit(w: i32, h: i32) -> i32 {
+    (w / 64).min(h / 42).clamp(10, 20) * 10
+}
+
 fn main() {
     let root = data_dir();
     let history_path = root.join("history.json");
-    let settings_path = root.join("settings.json");
-
-    let cfg = load(&settings_path);
-
-    let mut theme = cfg["theme"]
-        .as_u64()
-        .filter(|i| *i < 4)
-        .map(|i| i as usize)
-        .unwrap_or_else(|| usize::from(!cfg["dark"].as_bool().unwrap_or(false)));
-
-    let themes = ["Dark", "Light", "Gruber Darker", "Nord"];
-
-    let mut thresholds = [85, 80, 80];
-
-    for (i, v) in arr(&cfg["thresholds"]).iter().take(3).enumerate() {
-        if let Some(n) = v.as_i64() {
-            thresholds[i] = n.clamp(50, 100) as i32;
-        }
-    }
+    let mut prefs = Preferences::legacy(&load(&root.join("settings.json")));
+    let themes = THEMES;
+    let intervals = INTERVALS;
 
     let mut history = arr(&load(&history_path)).to_vec();
     history.sort_by_key(|v| v["time"].as_u64().unwrap_or(0));
@@ -1696,24 +1806,10 @@ fn main() {
     rl.set_target_fps(60);
     rl.set_window_min_size(640, 540);
 
-    let font = rl
-        .load_font_from_memory(
-            &th,
-            ".ttf",
-            include_bytes!("../Iosevka-Nerd-Font-Complete.ttf"),
-            24,
-            None,
-        )
-        .expect("Iosevka font");
-
-    let raw: &raylib::ffi::Font = font.as_ref();
-
-    unsafe {
-        raylib::ffi::SetTextureFilter(
-            raw.texture,
-            raylib::ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32,
-        );
-    }
+    let (mut fonts, mut font) = font_settings::Fonts::new(&mut rl, &th, &mut prefs);
+    let wordmark = font_settings::wordmark(&mut rl, &th);
+    let mut settings = false;
+    let mut drag = None;
 
     let (req, work) = mpsc::channel::<bool>();
     let (tx, rx) = mpsc::channel();
@@ -1743,14 +1839,12 @@ fn main() {
     let mut pending = true;
     let mut last = Instant::now();
     let mut paused = false;
-    let mut interval = 1usize;
 
-    let intervals = [10, 30, 60, 300];
     let ranges = [120, 3600, 86400, 604800];
 
     let mut range = 0usize;
     let mut scroll = 0i32;
-    let mut message = String::new();
+    let mut message = fonts.notice.clone();
     let mut section = 0usize;
 
     use KeyboardKey::*;
@@ -1821,6 +1915,16 @@ fn main() {
             }
         }
 
+        if let Some(status) = fonts.update(&mut rl, &th, &mut font, &mut prefs) {
+            message = status;
+        }
+        let Preferences {
+            mut theme,
+            mut zoom_pct,
+            mut interval,
+            mut thresholds,
+        } = prefs;
+        let logo = wordmark.as_ref().unwrap_or(&font);
         let key = |k| rl.is_key_pressed(k);
 
         if key(KEY_Q) {
@@ -1828,27 +1932,28 @@ fn main() {
         }
 
         if key(KEY_ESCAPE) {
+            settings = false;
             help = false;
             toast.clear();
         }
 
-        if key(KEY_SLASH) {
+        if !settings && key(KEY_SLASH) {
             help = !help;
         }
 
         let shift = rl.is_key_down(KEY_LEFT_SHIFT) || rl.is_key_down(KEY_RIGHT_SHIFT);
 
-        let mut refresh = !help && key(KEY_R);
-        let mut export = !help && key(KEY_E);
-        let mut copy = !help && key(KEY_C);
+        let mut refresh = !help && !settings && key(KEY_R);
+        let mut export = !help && !settings && key(KEY_E);
+        let mut copy = !help && !settings && key(KEY_C);
         let mut changed = false;
         let mut next = section;
 
         let mut cycle_theme = false;
 
-        let bounds = [(60, 100), (50, 95), (50, 100)];
+        let bounds = BOUNDS;
 
-        if !help {
+        if !help && !settings {
             for (i, k) in [KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR, KEY_FIVE]
                 .iter()
                 .enumerate()
@@ -1881,7 +1986,7 @@ fn main() {
                 };
             }
 
-            if section == 0 {
+            if section == 0 || section == 3 {
                 for (i, k) in [KEY_F1, KEY_F2, KEY_F3].iter().enumerate() {
                     if key(*k) {
                         show[i] = !show[i];
@@ -1900,7 +2005,7 @@ fn main() {
             }
 
             if key(KEY_H) {
-                range = (range + 1) % 3;
+                range = (range + 1) % 4;
             }
 
             for (i, k) in [KEY_U, KEY_B, KEY_S].iter().enumerate() {
@@ -1908,24 +2013,77 @@ fn main() {
                     thresholds[i] = (thresholds[i] + if shift { -1 } else { 1 })
                         .clamp(bounds[i].0, bounds[i].1);
 
+                    message = format!(
+                        "{} limit {}{}",
+                        ["CPU", "Battery", "SSD"][i],
+                        thresholds[i],
+                        if i == 0 { " C" } else { "%" }
+                    );
                     changed = true;
                 }
             }
         }
 
-        let w = rl.get_screen_width();
-        let h = rl.get_screen_height();
+        let sw = rl.get_screen_width();
+        let sh = rl.get_screen_height();
+        let limit = zoom_limit(sw, sh);
+        let ctrl = rl.is_key_down(KEY_LEFT_CONTROL) || rl.is_key_down(KEY_RIGHT_CONTROL);
+
+        if ctrl {
+            let effective = zoom_pct.min(limit);
+            let requested = if key(KEY_ZERO) || key(KEY_KP_0) {
+                Some(100)
+            } else if key(KEY_EQUAL) || key(KEY_KP_ADD) {
+                Some(effective + 10)
+            } else if key(KEY_MINUS) || key(KEY_KP_SUBTRACT) {
+                Some(effective - 10)
+            } else {
+                None
+            };
+            if let Some(target) = requested {
+                if target <= limit {
+                    zoom_pct = target.max(70);
+                    changed = true;
+                }
+                drag = None;
+                message = if target > limit {
+                    format!("Zoom {limit}% - enlarge window to zoom further")
+                } else {
+                    format!("Zoom {zoom_pct}%")
+                };
+            }
+        }
+
+        let scale = zoom_pct.min(limit) as f32 / 100.;
+        let w = (sw as f32 / scale).round() as i32;
+        let h = (sh as f32 / scale).round() as i32;
+        let physical = |v: i32| (v as f32 * scale).round() as i32;
         let dt = rl.get_frame_time().min(0.05);
-        let mouse = rl.get_mouse_position();
+        let mouse = rl.get_mouse_position() / scale;
 
         let pressed = rl.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_LEFT);
 
-        let click = pressed && !help;
+        let click = pressed && !help && !settings;
         let t = Theme::new(theme);
-        let top = 100;
-
-        let (margin, span, bottom, split, col, left) = layout(w, h, section);
-
+        let margin = (w / 25).max((w - 1440) / 2);
+        let span = w - 2 * margin;
+        let nav = ["Overview", "Storage", "Battery", "Thermals", "Alerts"];
+        let actions = [
+            "Keys [?]",
+            themes[theme],
+            if paused { "Resume" } else { "Pause" },
+            "Settings",
+        ];
+        let needed = nav.iter().map(|s| width(&font, s, 16) + 23).sum::<i32>()
+            + actions
+                .iter()
+                .map(|s| width(&font, s, 16) + 21)
+                .sum::<i32>()
+            + width(logo, "w&r", 36)
+            + 32;
+        let narrow = span < needed.max(800);
+        let top = if narrow { 92 } else { 69 };
+        let bottom = h - 48;
         if cached != Some((range, thresholds)) {
             let cutoff = snapshot_time(&current).saturating_sub(ranges[range]);
 
@@ -1958,25 +2116,35 @@ fn main() {
 
         let ease = |v: f32| v * v * (3.0 - 2.0 * v);
 
-        let total = if section == 0 {
-            if split {
-                (bottom - top).min(680).max(
-                    150 + overview
-                        .side
-                        .iter()
-                        .map(|item| height(item) + 3)
-                        .sum::<i32>(),
-                )
-            } else {
-                460 + overview.side.iter().map(height).sum::<i32>()
-            }
-        } else {
-            detail_layout(&groups[section - 1], section, col).1
+        let rh = ((bottom - top - 246) / 3).clamp(86, 136);
+        if section == 0 && key(KEY_TAB) && focus < 2 {
+            scroll = (58 + 3 * rh + 47 + 130 - (bottom - top)).max(0)
+        }
+
+        let chart = 58 + rh * 3 + 47;
+        let prefix = match section {
+            0 => chart + 144,
+            3 => chart + 118,
+            4 => 425,
+            _ => 0,
         };
+
+        let details = if section == 0 {
+            &overview.side
+        } else {
+            &groups[section - 1]
+        };
+
+        let (rows, size) = detail_layout(&font, details, section, span);
+        let total = prefix + size;
+        let held = rl.is_mouse_button_down(MouseButton::MOUSE_BUTTON_LEFT) && !help && !settings;
+        if section != 4 || !held {
+            drag = None
+        }
 
         let max_scroll = (total - (bottom - top)).max(0);
 
-        if !help {
+        if !help && !settings {
             scroll -= (rl.get_mouse_wheel_move() * 55.0) as i32;
 
             if rl.is_key_down(KEY_J) || rl.is_key_down(KEY_DOWN) {
@@ -1993,188 +2161,334 @@ fn main() {
         let offset = top - scroll + ((1.0 - ease(entry)) * 14.0) as i32;
 
         {
-            let mut d = rl.begin_drawing(&th);
+            let mut frame = rl.begin_drawing(&th);
+            let mut d = frame.begin_mode2D(Camera2D {
+                zoom: scale,
+                ..Default::default()
+            });
+
             d.clear_background(t.bg);
 
-            text(&mut d, &font, "w&r", margin, 14, 30, t.ink);
-
-            let status = if current.is_null() {
-                "Collecting...".into()
-            } else if paused {
-                "Paused".into()
-            } else {
-                format!("Sensors {}s ago", received.elapsed().as_secs())
-            };
-
-            text(&mut d, &font, &status, margin + 75, 24, 15, t.muted);
-
-            let theme_label = format!("{} [D]", themes[theme]);
-
-            let theme_x = w - margin - width(&font, &theme_label, 16) - 16;
-
-            cycle_theme |= button(&mut d, &font, t, &theme_label, theme_x, 15, mouse, click);
-
-            if button(
-                &mut d,
-                &font,
-                t,
-                "Keys [?]",
-                theme_x - 100,
-                15,
-                mouse,
-                click,
-            ) {
-                help = true;
-            }
-
             let mut x = margin;
-
-            for (i, label) in [
-                "1 Overview",
-                "2 Storage",
-                "3 Battery",
-                "4 Thermals",
-                "5 Alerts",
-            ]
-            .iter()
-            .enumerate()
-            {
-                let bw = width(&font, label, 16) + 16;
-
-                if section == i {
-                    d.draw_rectangle(x, 56, bw, 27, Color::new(t.ink.r, t.ink.g, t.ink.b, 35));
-                }
-
-                if button(&mut d, &font, t, label, x, 56, mouse, click) {
-                    next = i;
-                }
-
-                x += bw + 6;
+            for (c, ink) in [("w", t.ink), ("&", t.warn), ("r", t.ink)] {
+                text(&mut d, logo, c, x, 13, 36, ink);
+                x += width(logo, c, 36) - 3;
             }
 
-            d.draw_line(margin, 95, w - margin, 95, t.line);
+            x = if narrow { margin } else { x + 27 };
+            let nav_y = if narrow { 53 } else { 19 };
 
+            for (i, name) in nav.iter().enumerate() {
+                let tw = width(&font, name, 16);
+                if button(
+                    &mut d,
+                    &font,
+                    Theme {
+                        ink: if i == section { t.ink } else { t.muted },
+                        ..t
+                    },
+                    name,
+                    x,
+                    nav_y,
+                    mouse,
+                    click,
+                ) {
+                    next = i
+                }
+                if section == i {
+                    d.draw_rectangle(x + 8, nav_y + 29, tw, 2, t.warn)
+                }
+                x += tw + 23
+            }
+
+            let mut end = w - margin;
+
+            for (i, name) in actions.iter().enumerate() {
+                end -= width(&font, name, 16) + 21;
+                if button(&mut d, &font, t, name, end, 19, mouse, click) {
+                    match i {
+                        0 => help = true,
+                        1 => cycle_theme = true,
+                        3 => settings = true,
+                        _ => paused = !paused,
+                    }
+                }
+            }
+
+            d.draw_line(margin, top - 1, w - margin, top - 1, t.line);
             {
-                let mut clip = d.begin_scissor_mode(margin, top, span, bottom - top);
+                let mut d = d.begin_scissor_mode(
+                    physical(margin - 12),
+                    physical(top),
+                    physical(w - margin + 12) - physical(margin - 12),
+                    physical(bottom) - physical(top),
+                );
 
-                if section == 0 {
-                    let inside = mouse.y >= top as f32 && mouse.y < bottom as f32;
+                let m = if !help && !settings && inside(mouse, 0, top, w, bottom - top) {
+                    mouse
+                } else {
+                    Vector2::new(-9999., -9999.)
+                };
 
-                    if let Some(tab) = overview.draw(
-                        &mut clip,
+                let click = click && m.x >= 0.;
+
+                if matches!(section, 0 | 3) {
+                    traces(
+                        &mut d,
                         &font,
                         t,
-                        left,
+                        &overview,
+                        &current,
+                        margin,
                         offset,
-                        col,
-                        total,
-                        split,
-                        ease(meter),
-                        focus,
-                        mouse,
-                        click && inside,
+                        span,
+                        rh,
+                        m,
+                        click,
                         &mut show,
-                        &animated,
-                        if paused {
-                            0.
-                        } else {
-                            received.elapsed().as_secs_f32().min(2.)
-                        },
-                    ) {
-                        next = tab;
-                    }
-                } else {
-                    for (item, x, y, width) in detail_layout(&groups[section - 1], section, col).0 {
-                        let y = y + offset;
+                        if section == 0 { focus } else { usize::MAX },
+                        &mut next,
+                        &mut range,
+                    );
 
-                        if y + height(item) > top && y < bottom {
-                            draw_item(ease(meter), &mut clip, &font, t, item, left + x, y, width);
+                    let y = offset + chart;
+                    d.draw_line(margin, y, w - margin, y, t.line);
+
+                    if section == 0 {
+                        d.draw_line(w / 2, y + 19, w / 2, y + 110, t.line);
+
+                        for i in 0..2 {
+                            let x = margin + i as i32 * (span / 2 + 26);
+                            let len = span / 2 - 26;
+                            let (value, desc, l, v) = &overview.cards[i];
+                            let over = inside(m, x, y, len, 124);
+
+                            if over && click {
+                                next = i + 1
+                            }
+
+                            let c = if i == 0 { t.warn } else { t.ok };
+
+                            if focus == i || over {
+                                d.draw_rectangle(x, y, len, 2, c)
+                            }
+
+                            let title = ["SSD wear", "Battery health"][i];
+                            text(&mut d, &font, title, x, y + 29, 20, t.ink);
+
+                            let a = x + width(&font, title, 20) + 13;
+                            d.draw_line(a, y + 42, a + 9, y + 33, c);
+                            d.draw_line(a + 3, y + 33, a + 9, y + 33, c);
+                            d.draw_line(a + 9, y + 33, a + 9, y + 39, c);
+
+                            right(
+                                &mut d,
+                                &font,
+                                value,
+                                x + len,
+                                y + 19,
+                                32,
+                                if *l == 2 { t.bad } else { t.ink },
+                            );
+
+                            stripe(
+                                &mut d,
+                                t,
+                                x,
+                                y + 62,
+                                len,
+                                if v.is_some() {
+                                    animated[i] as f64 * ease(meter) as f64
+                                } else {
+                                    0.
+                                },
+                                c,
+                            );
+
+                            let extra = if i == 1 {
+                                overview
+                                    .side
+                                    .iter()
+                                    .find_map(|it| match it {
+                                        Item::Row(k, v, _) if k == "Cycles" && v != "n/a" => {
+                                            Some(format!("{v} cycles"))
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default()
+                            } else if desc.contains("written") {
+                                desc.clone()
+                            } else {
+                                String::new()
+                            };
+
+                            text(
+                                &mut d,
+                                &font,
+                                ["Endurance used", "Capacity retained"][i],
+                                x,
+                                y + 90,
+                                15,
+                                t.muted,
+                            );
+
+                            right(&mut d, &font, &extra, x + len, y + 90, 15, t.muted)
                         }
+
+                        d.draw_line(margin, y + 128, w - margin, y + 128, t.line)
+                    } else {
+                        for i in 0..3 {
+                            let x = margin + i as i32 * span / 3;
+                            let len = span / 3 - 29;
+                            let limit = [thresholds[0], 85, 70][i];
+                            let v = temp(&current, KINDS[i]);
+
+                            text(
+                                &mut d,
+                                &font,
+                                &format!("{} HEADROOM", KINDS[i]),
+                                x,
+                                y + 15,
+                                15,
+                                t.muted,
+                            );
+
+                            text(
+                                &mut d,
+                                &font,
+                                &v.map_or("n/a".into(), |n| format!("{:.0} C", limit as f64 - n)),
+                                x,
+                                y + 37,
+                                26,
+                                t.ink,
+                            );
+
+                            d.draw_rectangle(x, y + 72, len, 4, t.line);
+
+                            if let Some(v) = v {
+                                d.draw_rectangle(
+                                    x,
+                                    y + 72,
+                                    (v.clamp(0., 100.) * len as f64 / 100.) as i32,
+                                    4,
+                                    tones(t)[i],
+                                )
+                            }
+
+                            d.draw_rectangle(x + limit * len / 100, y + 68, 2, 12, t.ink);
+                            text(
+                                &mut d,
+                                &font,
+                                &format!("Limit {limit} C"),
+                                x,
+                                y + 86,
+                                15,
+                                t.muted,
+                            )
+                        }
+                    }
+                } else if section == 4 {
+                    changed |= limits_ui(
+                        &mut d,
+                        &font,
+                        t,
+                        &overview,
+                        &current,
+                        margin,
+                        offset,
+                        span,
+                        if drag.is_some() { mouse } else { m },
+                        click,
+                        held,
+                        &mut drag,
+                        &mut thresholds,
+                        &bounds,
+                    )
+                }
+
+                for (it, dx, dy, len) in rows {
+                    let y = offset + prefix + dy;
+                    if y < bottom && y + item_height(&font, it, len) > top {
+                        draw_item(&mut d, &font, t, it, margin + dx, y, len, ease(meter))
                     }
                 }
             }
 
             if max_scroll > 0 {
-                let track = bottom - top;
-                let thumb = (track * track / total).max(20);
-
+                let sh = bottom - top;
+                let thumb = (sh * sh / total).max(20);
                 d.draw_rectangle(
-                    w - 9,
-                    top + (track - thumb) * scroll / max_scroll,
+                    w - margin + 11,
+                    top + ((sh - thumb) as i64 * scroll as i64 / max_scroll as i64) as i32,
                     3,
                     thumb,
                     t.muted,
-                );
+                )
             }
 
             d.draw_line(margin, bottom, w - margin, bottom, t.line);
+            let status = if paused {
+                "Paused".into()
+            } else if current.is_null() {
+                "Collecting...".into()
+            } else {
+                format!("Sensors {}s ago", received.elapsed().as_secs())
+            };
 
-            let y = bottom + 9;
-            let mut x = margin;
+            let issues = groups[3]
+                .iter()
+                .filter(|v| matches!(v,Item::Group(g) if *g!="Monitoring"))
+                .count();
 
-            for (i, label) in [
-                "Refresh [R]",
-                "Export [E]",
-                "Copy [C]",
-                if paused { "Resume [P]" } else { "Pause [P]" },
-                &format!(
-                    "{}{}s [T]",
-                    if span >= 760 { "Interval " } else { "" },
-                    intervals[interval]
-                ),
-                &format!(
-                    "{}{} [H]",
-                    if span >= 760 { "Range " } else { "" },
-                    ["Live", "1h", "24h", "7d"][range]
-                ),
+            text(&mut d, &font, &status, margin, bottom + 16, 15, t.muted);
+
+            let mut x = margin + 130;
+            for (i, name) in [
+                "Refresh",
+                "Export",
+                "Copy",
+                &format!("Every {}s", intervals[interval]),
+                PERIODS[range],
             ]
             .iter()
             .enumerate()
             {
-                if i == 3 {
-                    d.draw_line(x + 3, y + 5, x + 3, y + 22, t.line);
-
-                    x += 8;
-                }
-
-                if button(&mut d, &font, t, label, x, y, mouse, click) {
+                if button(&mut d, &font, t, name, x, bottom + 10, mouse, click) {
                     match i {
                         0 => refresh = true,
                         1 => export = true,
                         2 => copy = true,
-                        3 => paused = !paused,
-                        4 => interval = (interval + 1) % 4,
-                        _ => range = (range + 1) % 3,
+                        3 => interval = (interval + 1) % 4,
+                        _ => range = (range + 1) % 4,
                     }
                 }
-
-                x += width(&font, label, 16) + 16;
+                x += width(&font, name, 16) + 21
             }
 
-            let mut right = w - margin;
-            let y = y + if span < 1080 { 34 } else { 0 };
+            let status = if issues > 0 {
+                format!("{issues} alert{}", if issues == 1 { "" } else { "s" })
+            } else if current.is_null() {
+                "Waiting".into()
+            } else if narrow {
+                "No alerts".into()
+            } else {
+                "No active alerts".into()
+            };
 
-            for i in (0..3).rev() {
-                let label = format!(
-                    "{} {}{}",
-                    ["CPU", "Battery", "SSD"][i],
-                    thresholds[i],
-                    if i == 0 { "C" } else { "%" }
-                );
-
-                let start = right - width(&font, &label, 15) - 55;
-
-                text(&mut d, &font, &label, start, y + 5, 15, t.muted);
-
-                for (delta, sign, px) in [(-1, "-", right - 50), (1, "+", right - 25)] {
-                    if button(&mut d, &font, t, sign, px, y, mouse, click) {
-                        thresholds[i] = (thresholds[i] + delta).clamp(bounds[i].0, bounds[i].1);
-
-                        changed = true;
-                    }
-                }
-
-                right = start - 12;
+            if button(
+                &mut d,
+                &font,
+                Theme {
+                    ink: if issues > 0 { t.warn } else { t.muted },
+                    ..t
+                },
+                &status,
+                w - margin - width(&font, &status, 16) - 16,
+                bottom + 10,
+                mouse,
+                click,
+            ) {
+                next = 4
             }
 
             if !message.is_empty() {
@@ -2200,14 +2514,96 @@ fn main() {
                 text(&mut d, &font, &label, tx + 16, 111, 16, fade(t.bg));
             }
 
+            if settings {
+                d.draw_rectangle(0, 0, w, h, Color::new(0, 0, 0, 150));
+                let x = (w - 560) / 2;
+                let y = (h - 254) / 2;
+                let px = x + 24;
+
+                d.draw_rectangle(x, y, 560, 254, t.bg);
+                d.draw_rectangle_lines(x, y, 560, 254, t.line);
+
+                text(&mut d, &font, "Settings", px, y + 17, 24, t.ink);
+                d.draw_line(px, y + 56, x + 536, y + 56, t.line);
+
+                text(&mut d, &font, "Interface font", px, y + 73, 19, t.ink);
+                let file = fonts.active.to_string_lossy();
+
+                text(
+                    &mut d,
+                    &font,
+                    &fit(&font, &file, 510, 16),
+                    px,
+                    y + 102,
+                    16,
+                    t.muted,
+                );
+
+                let select = pressed && !click;
+
+                if button(
+                    &mut d,
+                    &font,
+                    Theme { ink: t.warn, ..t },
+                    "Choose font...",
+                    px - 8,
+                    y + 136,
+                    mouse,
+                    select,
+                ) {
+                    fonts.choose();
+                }
+
+                if button(
+                    &mut d,
+                    &font,
+                    t,
+                    "Use system font",
+                    px + 192,
+                    y + 136,
+                    mouse,
+                    select,
+                ) {
+                    fonts.reset();
+                }
+
+                text(
+                    &mut d,
+                    &font,
+                    "~/.config/wr/config.toml",
+                    px,
+                    y + 181,
+                    15,
+                    t.muted,
+                );
+
+                text(
+                    &mut d,
+                    &font,
+                    &fit(&font, &fonts.notice, 510, 15),
+                    px,
+                    y + 213,
+                    15,
+                    t.ink,
+                );
+
+                if button(&mut d, &font, t, "Close", x + 457, y + 16, mouse, select)
+                    || (select && !inside(mouse, x, y, 560, 254))
+                {
+                    settings = false;
+                }
+            }
+
             if help {
                 d.draw_rectangle(0, 0, w, h, Color::new(0, 0, 0, 140));
 
                 let x = w / 2 - 260;
-                let y = h / 2 - 233;
+                let row_height = ((h - 80) / 14).min(30);
+                let panel = 64 + 14 * row_height;
+                let y = (h - panel) / 2;
 
-                d.draw_rectangle(x, y, 520, 466, t.bg);
-                d.draw_rectangle_lines(x, y, 520, 466, t.line);
+                d.draw_rectangle(x, y, 520, panel, t.bg);
+                d.draw_rectangle_lines(x, y, 520, panel, t.line);
 
                 text(
                     &mut d,
@@ -2225,19 +2621,20 @@ fn main() {
                     ("F1 / F2 / F3", "Toggle CPU / GPU / SSD traces"),
                     ("Enter", "Open summary / return"),
                     ("J / K or arrows", "Scroll down / up"),
-                    ("R / P", "Refresh / pause or resume"),
+                    ("R / P or Space", "Refresh / pause or resume"),
                     ("E / C", "Export / copy report"),
                     ("T / H", "Refresh interval / history range"),
                     ("U / B / S", "Raise CPU / battery / SSD limit"),
                     ("Shift + U / B / S", "Lower the corresponding limit"),
                     ("D", "Cycle color theme"),
+                    ("Ctrl + / - / 0", "Zoom in / out / reset to 100%"),
                     ("? or /", "Toggle shortcuts"),
                     ("Q or Ctrl+Q", "Quit   |   Esc dismisses overlays"),
                 ]
                 .iter()
                 .enumerate()
                 {
-                    let yy = y + 60 + i as i32 * 30;
+                    let yy = y + 55 + i as i32 * row_height;
 
                     text(&mut d, &font, keys, x + 22, yy, 16, t.ink);
 
@@ -2261,17 +2658,17 @@ fn main() {
             entry = 0.0;
         }
 
-        if changed {
-            if let Err(e) = save(
-                &settings_path,
-                &json!({
-                    "theme": theme,
-                    "dark": theme != 1,
-                    "thresholds": thresholds
-                }),
-            ) {
+        if changed || interval != prefs.interval {
+            let updated = Preferences {
+                theme,
+                zoom_pct,
+                interval,
+                thresholds,
+            };
+            if let Err(e) = fonts.save_preferences(prefs, updated) {
                 message = format!("Settings: {e}");
             }
+            prefs = updated;
         }
 
         if export || copy {

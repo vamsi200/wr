@@ -106,7 +106,23 @@ Hardware sampling runs on a separate thread from the graphical interface.
 
 ## Local data
 
-All collected history, settings, and exported reports are stored locally under:
+Preferences live in `~/.config/wr/config.toml`. Edits take effect while the app runs. On first launch, missing preferences are imported from the old `settings.json` if available. The app leaves that file untouched.
+
+```toml
+[ui]
+theme = "Dark"
+zoom_pct = 100
+
+[monitor]
+refresh_seconds = 30
+
+[alerts]
+cpu_celsius = 85
+battery_health_percent = 80
+ssd_wear_percent = 80
+```
+
+History and exported reports remain under
 
 ```text
 $XDG_STATE_HOME/w-and-r/
@@ -117,7 +133,6 @@ If `XDG_STATE_HOME` is not set, the default location is:
 ```text
 ~/.local/state/w-and-r/
 ├── history.json
-├── settings.json
 └── report.json
 ```
 
