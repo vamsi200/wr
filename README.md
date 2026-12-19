@@ -4,6 +4,22 @@ A lightweight Linux application for monitoring hardware wear, health, and therma
 
 Built with Rust and raylib.
 
+## Screenshots
+### Overview
+![w1](assets/w1.png)
+
+### Storage
+![w2](assets/w2.png)
+
+### Battery
+![w3](assets/w3.png)
+
+### Thermals
+![w4](assets/w4.png)
+
+### Alerts
+![w5](assets/w5.png)
+
 ## Installation
 
 ### Requirements
